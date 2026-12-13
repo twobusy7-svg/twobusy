@@ -1,0 +1,14 @@
+services:
+  syokicart:
+    build: .
+    container_name: syokicart-backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - syokicart_data:/app/data
+
+volumes:
+  syokicart_data:
