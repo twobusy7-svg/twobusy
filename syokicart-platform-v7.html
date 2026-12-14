@@ -140,6 +140,22 @@ table{width:100%;border-collapse:collapse;font-size:.92rem}th,td{text-align:left
  .pc-body{padding:12px 12px 12px;gap:6px}.pc-name{font-size:.92rem}.pc-price{font-size:1rem}.pc-pill{padding:6px 10px;font-size:.74rem}
 }
 @media(max-width:360px){.pgrid{grid-template-columns:1fr}}
+.thumb{width:44px;height:44px;border-radius:10px;object-fit:cover;flex:none;display:block;background:var(--bg)}
+.thumb.ph{display:grid;place-items:center;font-weight:800;font-size:.85rem;background:hsl(var(--h) 60% 88%);color:hsl(var(--h) 55% 26%)}
+.shot{position:relative;min-height:170px;border:2px dashed var(--line);border-radius:var(--r);background:var(--bg);display:grid;place-items:center;overflow:hidden;margin-bottom:10px}
+.shot img{display:block;width:100%;max-height:280px;object-fit:contain}
+.shot .hint{padding:18px;text-align:center;color:var(--mute)}
+.shot .busy{position:absolute;inset:0;display:grid;place-items:center;background:rgba(0,0,0,.5);color:#fff;font-weight:700}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pay{text-align:center;padding:4px 0}
+.pay h2{margin:6px 0 4px}
+.pay .big{font-size:1.9rem;font-weight:800;margin:4px 0}
+.pay .btns{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:14px}
+.pay-ic{width:60px;height:60px;border-radius:999px;display:grid;place-items:center;margin:8px auto 10px;font-size:1.7rem;font-weight:800;background:var(--bg);border:2px solid var(--line)}
+.pay-ic.ok{background:var(--green);border-color:var(--green);color:var(--on)}.pay-ic.bad{background:var(--red);border-color:var(--red);color:#fff}.pay-ic.warn{background:var(--mango);border-color:var(--mango);color:#111}
+.kspin{width:54px;height:54px;border-radius:999px;border:5px solid var(--line);border-top-color:var(--green);margin:8px auto 12px;animation:kspin 1s linear infinite}
+@keyframes kspin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.kspin{animation:none}}
 </style></head><body>
 <header><h1>Syoki<span>Cart</span></h1><button class="pill w" onclick="openM('addrM')" id="addrBtn">Set road</button><button class="pill" onclick="openCart()">Cart <span id="cc">0</span></button><button class="pill w" id="staffBtn" onclick="staffBtn()">Staff login</button></header>
 <nav id="nav" role="tablist"></nav><main id="app"></main>
@@ -153,6 +169,8 @@ table{width:100%;border-collapse:collapse;font-size:.92rem}th,td{text-align:left
 <div class="modal" id="coM"><div class="box"><button class="x" onclick="closeM('coM')">Close</button><h2>Checkout</h2><div id="coB"></div></div></div>
 <div class="modal" id="supM"><div class="box" style="max-width:560px"><button class="x" onclick="closeM('supM')">Close</button><div id="supB"></div></div></div>
 <div class="modal" id="loginM"><div class="box"><button class="x" onclick="closeM('loginM')">Close</button><h2>Staff login</h2><p class="mute">Supplier CRM, inventory, dispatch and analytics are for authorised SyokiCart staff only.</p><label class="f">Passcode</label><input id="pc" type="password" placeholder="Enter passcode" onkeydown="if(event.key==='Enter')login()"><div class="row" style="margin-top:14px"><button class="btn sp" onclick="login()">Log in</button></div><p class="mute">Use the staff passcode configured on the backend.</p></div></div>
+<div class="modal" id="payM"><div class="box"><button class="x" onclick="payClose()">Close</button><div id="payB" class="pay" role="status" aria-live="polite"></div></div></div>
+<div class="modal" id="prodM"><div class="box" style="max-width:520px"><button class="x" onclick="closeM('prodM')">Close</button><h2 id="prodT">Add product</h2><div id="prodB"></div></div></div>
 <div class="toast" id="toast"></div>
 <div id="cartbarWrap"></div>
 <script>
@@ -170,11 +188,16 @@ const $=s=>document.querySelector(s);
 const makeCustomerKey=()=>window.crypto&&crypto.randomUUID?crypto.randomUUID():"xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g,c=>{const r=Math.random()*16|0;return(c==="x"?r:(r&3|8)).toString(16)});
 let CUSTOMER_KEY=localStorage.getItem("syoki_customer_key");
 if(!CUSTOMER_KEY){CUSTOMER_KEY=makeCustomerKey();localStorage.setItem("syoki_customer_key",CUSTOMER_KEY)}
-let STAFF_TOKEN=sessionStorage.getItem("syoki_staff_token"),staffSaveQueue=Promise.resolve();
+let STAFF_TOKEN=sessionStorage.getItem("syoki_staff_token"),staffSaveQueue=Promise.resolve(),MPESA_INFO=null;
+const esc=s=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function apiRequest(path,options={}){
  const response=await fetch(path,{...options,headers:{"Content-Type":"application/json",...(options.headers||{})}});
- const data=await response.json();
- if(!response.ok)throw new Error(data.error||"Backend request failed.");
+ let data={};try{data=await response.json()}catch(_){}
+ if(!response.ok){
+  const waking=[502,503,504].includes(response.status);
+  const err=new Error(data.error||(waking?"The server is waking up. Try again in a few seconds.":"Backend request failed."));
+  err.status=response.status;err.data=data;throw err
+ }
  return data
 }
 function staffPayload(){return{suppliers:S.suppliers,products:S.products,orders:S.orders,reorders:S.reorders,orderSeq:S.orderSeq}}
@@ -186,6 +209,7 @@ async function syncStaffState(){
  try{
   const data=await apiRequest("/api/staff/state",{headers:{Authorization:"Bearer "+STAFF_TOKEN}});
   S.suppliers=data.suppliers;S.products=data.products;S.orders=data.orders;S.reorders=data.reorders;S.orderSeq=data.orderSeq;S.role="admin";
+  try{MPESA_INFO=await apiRequest("/api/staff/mpesa",{headers:{Authorization:"Bearer "+STAFF_TOKEN}})}catch(_){}
   localStorage.setItem(KEY,JSON.stringify(S))
  }catch(e){
   if(e.message==="Staff login required."){STAFF_TOKEN=null;sessionStorage.removeItem("syoki_staff_token");S.role="customer"}
@@ -195,7 +219,9 @@ async function syncStaffState(){
 async function connectBackend(){
  try{
   const catalog=await apiRequest("/api/catalog"),products=new Map(catalog.products.map(p=>[p.id,p])),suppliers=new Map(catalog.suppliers.map(s=>[s.id,s]));
-  S.products=S.products.map(p=>({...p,...(products.get(p.id)||{}),cost:p.cost}));
+  const localP=new Map(S.products.map(p=>[p.id,p]));
+  S.products=catalog.products.map(p=>({...(localP.get(p.id)||{}),...p}));
+  S.cart=S.cart.filter(i=>products.has(i.id));
   S.suppliers=S.suppliers.map(s=>({...s,...(suppliers.get(s.id)||{})}));
   S.orders=await apiRequest("/api/orders",{headers:{"X-Customer-Key":CUSTOMER_KEY}});
   if(STAFF_TOKEN)await syncStaffState();
@@ -203,6 +229,7 @@ async function connectBackend(){
  }catch(e){toast("Backend unavailable: "+e.message)}
 }
 const money=n=>"KSh "+Math.round(n).toLocaleString();
+function imgFail(el){const d=document.createElement("div");d.className="pc-ph";d.style.setProperty("--h",el.dataset.h||0);d.textContent=el.dataset.t||"";el.replaceWith(d)}
 const hue=s=>{let h=0;for(const c of s)h=(h*31+c.charCodeAt(0))%360;return h};
 const ini=s=>s.split(/\s+/).slice(0,2).map(w=>w[0]).join("").toUpperCase();
 const sup=id=>S.suppliers.find(x=>x.id===id),prod=id=>S.products.find(p=>p.id===id);
@@ -258,7 +285,7 @@ function vStore(a){const s=V.sup,pq=V.pq.toLowerCase(),all=S.products.filter(p=>
  ${cats.length>1?`<div class="pchips" role="toolbar" aria-label="Product categories">${["All",...cats].map(c=>`<button aria-pressed="${V.pc===c}" onclick="V.pc='${c.replace(/'/g,"\\'")}';render()">${c}</button>`).join("")}</div>`:""}
  <div class="psearch">${IC.search}<input placeholder="Search ${s.name} by product name" value="${V.pq}" oninput="V.pq=this.value;clearTimeout(window._t);window._t=setTimeout(()=>{render();const e=document.querySelector('.vh input');e.focus();e.setSelectionRange(e.value.length,e.value.length)},200)"></div></div>
  <div class="pgrid">${ps.map(p=>{const c=S.cart.find(i=>i.id===p.id)?.qty||0,out=p.stock<=0,low=!out&&p.stock<=p.low;
- return `<article class="pc${out?" out":""}"><div class="pc-img">${p.img?`<img src="${p.img}" alt="${p.name}" loading="lazy">`:`<div class="pc-ph" style="--h:${hue(p.name)}">${ini(p.name)}</div>`}
+ return `<article class="pc${out?" out":""}"><div class="pc-img">${p.img?`<img src="${esc(p.img)}" alt="${esc(p.name)}" loading="lazy" data-h="${hue(p.name)}" data-t="${esc(ini(p.name))}" onerror="imgFail(this)">`:`<div class="pc-ph" style="--h:${hue(p.name)}">${ini(p.name)}</div>`}
  ${p.cat?`<span class="pc-tag">${IC.spark}${p.cat}</span>`:""}${out?'<span class="pc-stock o">Out of stock</span>':low?`<span class="pc-stock">Only ${p.stock} left</span>`:""}
  <div class="pc-act">${out?`<button class="pc-add" disabled aria-label="Unavailable">${IC.plus}</button>`:c?`<div class="stp"><button onclick="qty(${p.id},-1)" aria-label="Remove one">−</button><b>${c}</b><button onclick="qty(${p.id},1)" aria-label="Add one">+</button></div>`:`<button class="pc-add" onclick="add(${p.id})" aria-label="Add ${p.name} to cart">${IC.plus}</button>`}</div></div>
  <div class="pc-body"><h3 class="pc-name">${p.name}</h3><div class="pc-price"><small>Ksh</small>${Math.round(p.price).toLocaleString()}</div>
@@ -290,46 +317,91 @@ function rCo(){const t=totals(),b=$("#coB"),dots=`<div class="row" style="margin
  else if(CO.step===2)b.innerHTML=dots+`<p><b>Payment method</b></p>${["M-Pesa","Card","Cash on delivery"].map(m=>`<label class="f" style="display:flex;gap:10px;align-items:center;padding:10px;border:1px solid var(--line);border-radius:10px"><input type="radio" name="pm" ${CO.pay===m?"checked":""} onchange="CO.pay='${m}'" style="width:20px;min-height:20px"> ${m}</label>`).join("")}<button class="btn" style="width:100%;margin-top:12px;padding:13px" onclick="CO.step=3;rCo()">Review order</button>`;
  else b.innerHTML=dots+`<div class="sm">${S.cart.map(i=>{const p=prod(i.id);return `<div><span>${p.name} × ${i.qty}</span><span>${money(p.price*i.qty)}</span></div>`}).join("")}<div><span>Delivery</span><span>${money(t.del)}</span></div><div><span>Service fee</span><span>${money(t.svc)}</span></div>${t.disc?`<div class="d"><span>Promo</span><span>−${money(t.disc)}</span></div>`:""}<div class="t"><span>Total (${CO.pay})</span><span>${money(t.tot)}</span></div></div><p class="mute">${CO.slot}</p><button class="btn" style="width:100%;margin-top:12px;padding:13px" onclick="place()">Place order</button>`}
 function coNext1(){const p=$("#ph").value.trim();if(p.replace(/\D/g,"").length<9){toast("Enter a valid phone number");return}CO.phone=p;CO.slot=$("#sl").value;CO.note=$("#nt").value;CO.step=2;rCo()}
-let _mpesaPollTimer = null;
-async function triggerMpesaStk(orderId, phone) {
- try {
-  const stk = await apiRequest("/api/payments/mpesa/stkpush", {
-   method: "POST",
-   headers: { "X-Customer-Key": CUSTOMER_KEY },
-   body: JSON.stringify({ orderId, phone })
-  });
-  toast(stk.customerMessage || "M-Pesa prompt sent. Enter your PIN.");
-  pollMpesaStatus(orderId);
- } catch (e) {
-  toast("M-Pesa prompt error: " + e.message);
+function triggerMpesaStk(orderId,phone){return payStart(orderId,phone)}
+let PAY=null,_payTok=0,_payTick=null;
+const payPhone=p=>{p=String(p||"").replace(/\D/g,"");return p.startsWith("254")?"0"+p.slice(3):p};
+function payReason(tx){
+ const c=tx&&tx.resultCode,d=(tx&&tx.resultDesc)||"";
+ if(c===1032)return"The request was cancelled on your phone.";
+ if(c===1)return"Your M-Pesa balance is too low for this payment.";
+ if(c===2001)return"The M-Pesa PIN entered was wrong.";
+ if(c===1037)return"The prompt timed out before a PIN was entered.";
+ if(c===1019||c===1025)return"M-Pesa couldn't complete this request. Please try again.";
+ return d||"The payment was not completed."
+}
+function payStart(orderId,phone){
+ const o=S.orders.find(x=>x.id===orderId);
+ PAY={orderId,phone:payPhone(phone||(o&&o.phone)||""),amount:o?o.total:0,state:"sending",msg:"",receipt:"",since:Date.now(),cool:0,edit:false};
+ openM("payM");paySend()
+}
+function payResume(orderId){
+ const o=S.orders.find(x=>x.id===orderId);
+ PAY={orderId,phone:payPhone(o&&o.phone),amount:o?o.total:0,state:"waiting",msg:"",receipt:"",since:Date.now(),cool:0,edit:false};
+ openM("payM");payDraw();payPoll(++_payTok,0)
+}
+function payClose(){closeM("payM")}
+async function paySend(){
+ const tok=++_payTok;PAY.state="sending";PAY.edit=false;payDraw();
+ try{
+  const r=await apiRequest("/api/payments/mpesa/stkpush",{method:"POST",headers:{"X-Customer-Key":CUSTOMER_KEY},body:JSON.stringify({orderId:PAY.orderId,phone:PAY.phone})});
+  if(tok!==_payTok)return;
+  PAY.amount=r.amount||PAY.amount;PAY.phone=payPhone(r.phone||PAY.phone);PAY.cool=Date.now()+(r.cooldown||25)*1000;PAY.since=Date.now();
+  if(r.mode==="mock"){PAY.state="test";payDraw();return}
+  PAY.state="waiting";payDraw();payPoll(tok,0)
+ }catch(e){
+  if(tok!==_payTok)return;
+  if(e.status===429){PAY.cool=Date.now()+((e.data&&e.data.retryAfter)||25)*1000;PAY.state="waiting";payDraw();payPoll(tok,0);return}
+  PAY.state="error";PAY.msg=e.message;payDraw()
  }
 }
-function pollMpesaStatus(orderId, attempts = 0) {
- if (_mpesaPollTimer) { clearTimeout(_mpesaPollTimer); _mpesaPollTimer = null; }
- if (attempts >= 15) return;
- _mpesaPollTimer = setTimeout(async () => {
-  try {
-   const st = await apiRequest("/api/payments/mpesa/status/" + encodeURIComponent(orderId), {
-    headers: { "X-Customer-Key": CUSTOMER_KEY }
-   });
-   const idx = S.orders.findIndex(x => x.id === orderId);
-   if (idx !== -1) {
-    S.orders[idx].paymentStatus = st.paymentStatus;
-    if (st.mpesaReceipt) S.orders[idx].mpesaReceipt = st.mpesaReceipt;
-    if (typeof st.orderStatus === "number") S.orders[idx].status = st.orderStatus;
-    localStorage.setItem(KEY, JSON.stringify(S));
-    if (V.tab === "orders") render();
-   }
-   if (st.paymentStatus === "Pending" || st.paymentStatus === "Unpaid") {
-    pollMpesaStatus(orderId, attempts + 1);
-   } else if (st.paymentStatus === "Paid") {
-    toast("M-Pesa payment confirmed" + (st.mpesaReceipt ? " · " + st.mpesaReceipt : ""));
-   } else if (st.paymentStatus === "Failed") {
-    toast("M-Pesa payment was not completed.");
-   }
-  } catch (_) {}
- }, 3000);
+function payPoll(tok,n){
+ setTimeout(async()=>{
+  if(tok!==_payTok||!PAY)return;
+  try{
+   const st=await apiRequest("/api/payments/mpesa/status/"+encodeURIComponent(PAY.orderId),{headers:{"X-Customer-Key":CUSTOMER_KEY}});
+   if(tok!==_payTok)return;
+   const i=S.orders.findIndex(x=>x.id===PAY.orderId);
+   if(i!==-1){S.orders[i].paymentStatus=st.paymentStatus;if(st.mpesaReceipt)S.orders[i].mpesaReceipt=st.mpesaReceipt;if(typeof st.orderStatus==="number")S.orders[i].status=st.orderStatus;localStorage.setItem(KEY,JSON.stringify(S));if(V.tab==="orders")render()}
+   if(st.transaction&&typeof st.transaction.ageSeconds==="number")PAY.since=Date.now()-st.transaction.ageSeconds*1000;
+   const hidden=!$("#payM").classList.contains("open");
+   if(st.paymentStatus==="Paid"){PAY.state="paid";PAY.receipt=st.mpesaReceipt||"";payDraw();if(hidden)toast("M-Pesa payment received"+(PAY.receipt?" · "+PAY.receipt:""));return}
+   if(st.paymentStatus==="Failed"){PAY.state="failed";PAY.msg=payReason(st.transaction);payDraw();if(hidden)toast("M-Pesa payment not completed");return}
+   if(st.mode==="mock"){PAY.state="test";payDraw();return}
+  }catch(_){}
+  if((Date.now()-PAY.since)/1000>120){PAY.state="slow";payDraw();return}
+  payDraw();payPoll(tok,n+1)
+ },n===0?2500:3000)
 }
+function payChange(){PAY.edit=true;payDraw();setTimeout(()=>{const e=$("#payPh");if(e)e.focus()},50)}
+function payNewNumber(){
+ const v=($("#payPh").value||"").trim();
+ if(v.replace(/\D/g,"").length<9){toast("Enter a valid phone number");return}
+ PAY.phone=payPhone(v);paySend()
+}
+function payTick(){
+ if(!PAY||!$("#payM").classList.contains("open"))return;
+ const t=$("#payTime"),b=$("#payAgain");
+ if(t){const sec=Math.max(0,Math.floor((Date.now()-PAY.since)/1000));t.textContent=Math.floor(sec/60)+":"+String(sec%60).padStart(2,"0")}
+ if(b){const w=Math.ceil((PAY.cool-Date.now())/1000);b.disabled=w>0;b.textContent=w>0?"Send again in "+w+"s":"Send again"}
+}
+function payDraw(){
+ const el=$("#payB");if(!el||!PAY)return;
+ if(PAY.edit&&$("#payPh"))return; /* don't wipe a number the customer is typing */
+ if(_payTick){clearInterval(_payTick);_payTick=null}
+ const ph=esc(PAY.phone),amt=money(PAY.amount),age=(Date.now()-PAY.since)/1000;
+ const again=`<button class="btn g" id="payAgain" onclick="paySend()">Send again</button>`,chg=`<button class="btn g" onclick="payChange()">Change number</button>`;
+ let h="";
+ if(PAY.edit)h=`<h2>Pay with another number</h2><p class="mute">The M-Pesa prompt goes to this number.</p><label class="f" style="text-align:left">M-Pesa phone number</label><input id="payPh" type="tel" inputmode="tel" value="${ph}" placeholder="07XX XXX XXX" onkeydown="if(event.key==='Enter')payNewNumber()"><div class="btns"><button class="btn" onclick="payNewNumber()">Send prompt</button><button class="btn g" onclick="PAY.edit=false;payDraw()">Back</button></div>`;
+ else if(PAY.state==="sending")h=`<div class="kspin"></div><h2>Sending prompt…</h2><p class="mute">Contacting M-Pesa for ${ph}</p>`;
+ else if(PAY.state==="waiting")h=`<div class="kspin"></div><h2>Check your phone</h2><div class="big">${amt}</div><p>Enter your M-Pesa PIN on the prompt sent to <b>${ph}</b>.</p><p class="mute">Waiting <span id="payTime">0:00</span></p>${age>15?`<div class="btns">${again}${chg}</div>`:""}`;
+ else if(PAY.state==="slow")h=`<div class="pay-ic warn">…</div><h2>No confirmation yet</h2><p>If you've entered your PIN, it can take a minute to show up. No prompt on your phone? Send it again.</p><div class="btns"><button class="btn" onclick="paySend2()">Check again</button>${again}${chg}</div>`;
+ else if(PAY.state==="paid")h=`<div class="pay-ic ok">✓</div><h2>Payment received</h2><div class="big">${amt}</div>${PAY.receipt?`<p class="mute">M-Pesa receipt <b>${esc(PAY.receipt)}</b></p>`:""}<div class="btns"><button class="btn" onclick="payClose()">Done</button></div>`;
+ else if(PAY.state==="test")h=`<div class="pay-ic warn">!</div><h2>M-Pesa is in test mode</h2><p>No prompt was sent to your phone. Please choose Cash on delivery for now, or try again once live M-Pesa is switched on.</p><div class="btns"><button class="btn" onclick="payClose()">Close</button></div>`;
+ else h=`<div class="pay-ic bad">!</div><h2>${PAY.state==="failed"?"Payment not completed":"Couldn't send the prompt"}</h2><p>${esc(PAY.msg)}</p><div class="btns"><button class="btn" onclick="paySend()">Try again</button>${chg}<button class="btn g" onclick="payClose()">Close</button></div>`;
+ el.innerHTML=h;
+ if(!PAY.edit&&(PAY.state==="waiting"||PAY.state==="slow")){payTick();_payTick=setInterval(payTick,1000)}
+}
+function paySend2(){PAY.state="waiting";PAY.since=Date.now()-20000;payDraw();payPoll(++_payTok,0)}
 async function place(){
  const s=cartS();if(!s||!S.addr)return;
  try{
@@ -339,7 +411,7 @@ async function place(){
   })});
   const o=result.order;S.products.forEach(p=>{if(Object.prototype.hasOwnProperty.call(result.stock,p.id))p.stock=result.stock[p.id]});
   S.orders.unshift(o);S.cart=[];S.promo="";save();closeM("coM");V.tab="orders";V.sup=null;render();window.scrollTo(0,0);toast("Order placed: "+o.id);
-  if(payMethod==="M-Pesa")triggerMpesaStk(o.id,customerPhone);
+  if(payMethod==="M-Pesa")payStart(o.id,customerPhone);
  }catch(e){toast(e.message)}
 }
 /* ---------- ORDERS ---------- */
@@ -353,7 +425,7 @@ function payBadge(o){
  if(ps==="Pending")return `<span class="tag warn">M-Pesa Pending</span>`;
  return `<span class="tag">M-Pesa Unpaid</span>`;
 }
-function vOrders(a){a.innerHTML=`<div class="rh"><h3>${isAdmin()?"All orders":"My orders"}</h3><small class="mute">Live status</small></div>`+(S.orders.length?S.orders.map(o=>`<div class="panel"><div class="row" style="flex-wrap:nowrap"><b>${o.id}</b><span class="tag ${o.status===4?"ok":"warn"}">${ST[o.status]}</span>${payBadge(o)}<span class="sp"></span><b>${money(o.total)}</b></div><p>${o.vendorName} · ${o.items.map(i=>i.name+" × "+i.qty).join(", ")}</p>${tl(o)}${o.rider?`<p>Rider: <b>${o.rider}</b>${o.status===3?` · Delivery code <b>${o.otp}</b>`:""}</p>`:""}${o.status<4?`<div class="row">${o.pay==="M-Pesa"&&o.paymentStatus!=="Paid"?`<button class="btn s" onclick="triggerMpesaStk('${o.id}','${(o.phone||"").replace(/'/g,"")}')">Send M-Pesa prompt</button>`:""}<button class="btn g s" onclick="toast('Support request sent for ${o.id}')">Get help</button>${o.status===0?`<button class="btn r s" onclick="cancelO('${o.id}')">Cancel</button>`:""}</div>`:`<div class="row"><button class="btn s" onclick="reorder('${o.id}')">Reorder</button></div>`}</div>`).join(""):'<div class="empty">No orders yet. Open a shop and add products.</div>')}
+function vOrders(a){a.innerHTML=(isAdmin()&&MPESA_INFO&&!MPESA_INFO.ready?`<div class="panel alert"><b>M-Pesa prompts are not live yet</b><p>${esc(MPESA_INFO.problem)}</p><p class="mute">Customers who choose M-Pesa won't get a prompt until this is fixed in your hosting settings.</p></div>`:"")+`<div class="rh"><h3>${isAdmin()?"All orders":"My orders"}</h3><small class="mute">Live status</small></div>`+(S.orders.length?S.orders.map(o=>`<div class="panel"><div class="row" style="flex-wrap:nowrap"><b>${o.id}</b><span class="tag ${o.status===4?"ok":"warn"}">${ST[o.status]}</span>${payBadge(o)}<span class="sp"></span><b>${money(o.total)}</b></div><p>${o.vendorName} · ${o.items.map(i=>i.name+" × "+i.qty).join(", ")}</p>${tl(o)}${o.rider?`<p>Rider: <b>${o.rider}</b>${o.status===3?` · Delivery code <b>${o.otp}</b>`:""}</p>`:""}${o.status<4?`<div class="row">${!isAdmin()&&o.pay==="M-Pesa"&&o.paymentStatus!=="Paid"?(o.paymentStatus==="Pending"?`<button class="btn s" onclick="payResume('${o.id}')">Check payment</button>`:`<button class="btn s" onclick="payStart('${o.id}','${(o.phone||"").replace(/[^0-9+]/g,"")}')">${o.paymentStatus==="Failed"?"Try M-Pesa again":"Pay with M-Pesa"}</button>`):""}<button class="btn g s" onclick="toast('Support request sent for ${o.id}')">Get help</button>${o.status===0?`<button class="btn r s" onclick="cancelO('${o.id}')">Cancel</button>`:""}</div>`:`<div class="row"><button class="btn s" onclick="reorder('${o.id}')">Reorder</button></div>`}</div>`).join(""):'<div class="empty">No orders yet. Open a shop and add products.</div>')}
 async function cancelO(id){
  const o=S.orders.find(x=>x.id===id);if(!o||o.status!==0)return;
  try{
@@ -393,13 +465,97 @@ let IQ="";
 function vInv(a){if(gate(a,"Inventory"))return;
  const rows=S.products.map(p=>({...p,s:sup(p.supplier)})).filter(p=>!IQ||(p.name+p.s.name).toLowerCase().includes(IQ.toLowerCase()));
  const lowAll=S.products.filter(p=>p.stock<=p.low),low=rows.filter(p=>p.stock<=p.low),pend=S.reorders.filter(r=>r.status==="Requested").length;
- a.innerHTML=`<div class="rh"><h3>Stock and restocking</h3><small class="mute">${S.products.length} products</small></div>
+ a.innerHTML=`<div class="rh"><h3>Stock and restocking</h3><div class="row"><small class="mute">${S.products.length} products</small><button class="btn s" onclick="openProd()">Add product</button></div></div>
  <div class="kpis"><div class="kpi"><b>${S.products.length}</b><span>Products</span></div><div class="kpi"><b style="color:${lowAll.length?"var(--red)":"inherit"}">${lowAll.length}</b><span>Low / out</span></div><div class="kpi"><b>${pend}</b><span>Restock requests</span></div></div>
  <div class="panel"><input value="${IQ}" placeholder="Search product or supplier" oninput="IQ=this.value;clearTimeout(window._t);window._t=setTimeout(()=>{render();const e=document.querySelector('.panel input');e.focus();e.setSelectionRange(e.value.length,e.value.length)},250)"></div>
  ${low.length?`<div class="panel alert"><b>Needs restocking (${low.length})</b>${low.slice(0,15).map(p=>`<div class="ln"><div><b>${p.name}</b><br><small class="mute">${p.s.name} · ${p.stock} left</small></div><button class="btn s" onclick="reo(${p.id})">Ask supplier</button></div>`).join("")}</div>`:""}
  <div class="panel tw"><table><thead><tr><th>Product</th><th>Shop</th><th>Stock</th><th>Price</th><th></th></tr></thead><tbody>
- ${rows.slice(0,120).map(p=>`<tr><td><b>${p.name}</b></td><td>${p.s.name}</td><td><input type="number" min="0" value="${p.stock}" style="width:76px" onchange="setStock(${p.id},this.value)"></td><td>${money(p.price)}</td><td><button class="btn g s" onclick="reo(${p.id})">Ask</button></td></tr>`).join("")}</tbody></table>${rows.length>120?`<p class="mute">Showing first 120. Search to narrow.</p>`:""}</div>
+ ${rows.slice(0,120).map(p=>`<tr><td><div class="row" style="flex-wrap:nowrap">${thumb(p)}<b>${esc(p.name)}</b></div></td><td>${p.s.name}</td><td><input type="number" min="0" value="${p.stock}" style="width:76px" onchange="setStock(${p.id},this.value)"></td><td>${money(p.price)}</td><td><div class="row" style="flex-wrap:nowrap"><button class="btn s" onclick="openProd(${p.id})">Edit</button><button class="btn g s" onclick="reo(${p.id})">Ask</button></div></td></tr>`).join("")}</tbody></table>${rows.length>120?`<p class="mute">Showing first 120. Search to narrow.</p>`:""}</div>
  <div class="rh"><h3>Restock requests</h3></div><div class="panel tw">${S.reorders.length?`<table><thead><tr><th>Product</th><th>Qty</th><th>Supplier</th><th>Status</th><th></th></tr></thead><tbody>${S.reorders.map((r,i)=>`<tr><td>${r.name}</td><td>${r.qty}</td><td>${r.supName}</td><td><span class="tag ${r.status==="Received"?"ok":"warn"}">${r.status}</span></td><td>${r.status==="Requested"?`<button class="btn s" onclick="recv(${i})">Received</button>`:""}</td></tr>`).join("")}</tbody></table>`:'<div class="empty">No restock requests yet.</div>'}</div>`}
+/* ---------- PRODUCT FORM + PHOTOS ---------- */
+const thumb=p=>p.img?`<img class="thumb" src="${esc(p.img)}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">`:`<span class="thumb ph" style="--h:${hue(p.name)}">${esc(ini(p.name))}</span>`;
+let PF=null;
+function openProd(id){
+ const p=id?prod(id):null;
+ const shops=S.suppliers.filter(x=>x.customerFacing).sort((a,b)=>a.name.localeCompare(b.name));
+ if(!shops.length){toast("No customer-facing shops to add products to");return}
+ PF={id:id||null,img:(p&&p.img)||"",preview:"",uploading:false,saving:false};
+ const cats=[...new Set(S.products.map(x=>x.cat).filter(Boolean))].sort();
+ $("#prodT").textContent=p?"Edit product":"Add product";
+ $("#prodB").innerHTML=`<div class="shot" id="pfShot"></div>
+ <div class="row"><button class="btn sp" type="button" onclick="$('#pfCam').click()">Take photo</button><button class="btn g sp" type="button" onclick="$('#pfFile').click()">Choose file</button><button class="btn g s" type="button" id="pfDel" onclick="PF.img='';PF.preview='';pfShot()">Remove</button></div>
+ <input id="pfCam" type="file" accept="image/*" capture="environment" hidden onchange="pickPhoto(this)"><input id="pfFile" type="file" accept="image/*" hidden onchange="pickPhoto(this)">
+ <label class="f">Product name</label><input id="pfName" maxlength="80" value="${esc(p?p.name:"")}" placeholder="e.g. Fresh mandazi">
+ <label class="f">Shop</label><select id="pfSup">${shops.map(x=>`<option value="${esc(x.id)}" ${(p?p.supplier:V.sup)===x.id?"selected":""}>${esc(x.name)}</option>`).join("")}</select>
+ <div class="two"><div><label class="f">Price (KSh)</label><input id="pfPrice" type="number" inputmode="numeric" min="0" value="${p?p.price:""}"></div><div><label class="f">Cost (KSh)</label><input id="pfCost" type="number" inputmode="numeric" min="0" value="${p?(p.cost||0):""}" placeholder="0"></div></div>
+ <div class="two"><div><label class="f">Stock</label><input id="pfStock" type="number" inputmode="numeric" min="0" value="${p?p.stock:""}" placeholder="0"></div><div><label class="f">Low-stock alert at</label><input id="pfLow" type="number" inputmode="numeric" min="0" value="${p?p.low:4}"></div></div>
+ <div class="two"><div><label class="f">Unit</label><input id="pfUnit" maxlength="20" value="${esc(p?p.unit:"Each")}" placeholder="Each, kg, pack"></div><div><label class="f">Category</label><input id="pfCat" maxlength="40" list="pfCats" value="${esc(p?p.cat:"")}"><datalist id="pfCats">${cats.map(c=>`<option value="${esc(c)}">`).join("")}</datalist></div></div>
+ <label class="f" style="display:flex;gap:10px;align-items:center"><input id="pfAge" type="checkbox" ${p&&p.age?"checked":""} style="width:20px;min-height:20px"> Needs an 18+ ID check on delivery</label>
+ <button class="btn" id="pfSave" style="width:100%;margin-top:14px;padding:13px" onclick="saveProd()">${p?"Save changes":"Add product"}</button>`;
+ pfShot();openM("prodM")
+}
+function pfShot(){
+ const el=$("#pfShot");if(!el||!PF)return;
+ const src=PF.preview||PF.img;
+ el.innerHTML=(src?`<img src="${esc(src)}" alt="Product photo preview">`:`<div class="hint"><b>No photo yet</b><br>Take a photo or choose one from your phone or computer.</div>`)+(PF.uploading?`<div class="busy">Uploading…</div>`:"");
+ const d=$("#pfDel");if(d)d.style.display=src&&!PF.uploading?"":"none"
+}
+async function loadBitmap(file){
+ if(window.createImageBitmap){try{return await createImageBitmap(file,{imageOrientation:"from-image"})}catch(_){}}
+ return new Promise((res,rej)=>{const u=URL.createObjectURL(file),i=new Image();i.onload=()=>{URL.revokeObjectURL(u);res(i)};i.onerror=()=>{URL.revokeObjectURL(u);rej(new Error("decode"))};i.src=u})
+}
+async function shrinkPhoto(file,max=1000,q=.82){
+ const bmp=await loadBitmap(file),w0=bmp.naturalWidth||bmp.width,h0=bmp.naturalHeight||bmp.height;
+ const k=Math.min(1,max/Math.max(w0,h0)),w=Math.max(1,Math.round(w0*k)),h=Math.max(1,Math.round(h0*k));
+ const c=document.createElement("canvas");c.width=w;c.height=h;
+ const x=c.getContext("2d");x.fillStyle="#fff";x.fillRect(0,0,w,h);x.drawImage(bmp,0,0,w,h);
+ if(bmp.close)bmp.close();
+ return new Promise((res,rej)=>c.toBlob(b=>b?res(b):rej(new Error("encode")),"image/jpeg",q))
+}
+async function uploadPhoto(blob){
+ const fd=new FormData();fd.append("photo",blob,"photo.jpg");
+ const r=await fetch("/api/staff/upload",{method:"POST",headers:{Authorization:"Bearer "+STAFF_TOKEN},body:fd});
+ let d={};try{d=await r.json()}catch(_){}
+ if(!r.ok)throw Object.assign(new Error(d.error||(r.status===401?"Staff login required.":"Photo upload failed.")),{status:r.status});
+ return d.url
+}
+function staffExpired(){STAFF_TOKEN=null;sessionStorage.removeItem("syoki_staff_token");S.role="customer";closeM("prodM");V.tab="shop";render();toast("Your staff session ended. Log in again.")}
+async function pickPhoto(inp){
+ const file=inp.files&&inp.files[0];inp.value="";
+ if(!file||!PF)return;
+ let blob;
+ try{blob=await shrinkPhoto(file)}catch(_){toast("Couldn't read that photo. Try a JPG or PNG.");return}
+ if(PF.preview)URL.revokeObjectURL(PF.preview);
+ PF.preview=URL.createObjectURL(blob);PF.uploading=true;pfShot();
+ try{
+  const url=await uploadPhoto(blob);
+  PF.img=url;toast("Photo uploaded")
+ }catch(e){
+  if(e.message==="Staff login required.")return staffExpired();
+  toast(e.message);
+ }finally{
+  if(PF){if(PF.preview)URL.revokeObjectURL(PF.preview);PF.preview="";PF.uploading=false;pfShot()}
+ }
+}
+async function saveProd(){
+ if(!PF||PF.saving)return;
+ if(PF.uploading){toast("Wait for the photo to finish uploading");return}
+ const body={name:$("#pfName").value.trim(),supplier:$("#pfSup").value,price:$("#pfPrice").value,cost:$("#pfCost").value||0,stock:$("#pfStock").value||0,low:$("#pfLow").value===""?4:$("#pfLow").value,unit:$("#pfUnit").value.trim()||"Each",cat:$("#pfCat").value.trim(),age:$("#pfAge").checked,img:PF.img||""};
+ if(!body.name){toast("Enter the product name");return}
+ if(body.price===""){toast("Enter the price");return}
+ const btn=$("#pfSave"),isNew=!PF.id;PF.saving=true;btn.disabled=true;btn.textContent="Saving…";
+ try{
+  const p=await apiRequest(isNew?"/api/staff/products":"/api/staff/products/"+PF.id,{method:isNew?"POST":"PATCH",headers:{Authorization:"Bearer "+STAFF_TOKEN},body:JSON.stringify(body)});
+  const i=S.products.findIndex(x=>x.id===p.id);
+  if(i>=0)S.products[i]=p;else S.products.push(p);
+  localStorage.setItem(KEY,JSON.stringify(S));
+  if(isNew)IQ=p.name;
+  closeM("prodM");render();toast(isNew?"Product added":"Product updated")
+ }catch(e){
+  if(e.message==="Staff login required.")return staffExpired();
+  toast(e.message);btn.disabled=false;btn.textContent=isNew?"Add product":"Save changes"
+ }finally{if(PF)PF.saving=false}
+}
 function setStock(id,v){prod(id).stock=Math.max(0,+v||0);save();render()}
 function reo(id){const p=prod(id),s=sup(p.supplier),q=Math.max(p.low*3-p.stock,p.low);
  const msg=`Hello ${s.name}, this is SyokiCart. Please confirm you can restock ${q} x ${p.name}. Share availability and delivery time.`;

@@ -4,12 +4,13 @@ import os
 import random
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,17 @@ VALID_PAYMENTS = {"M-Pesa", "Card", "Cash on delivery"}
 VALID_ZONES = {80, 150, 250}
 MAX_STATUS = 4
 
+# Product photos
+UPLOAD_MAX_BYTES = 6 * 1024 * 1024
+IMG_NAME_RE = re.compile(r"^[a-f0-9]{32}\.(jpg|png|webp)$")
+IMG_URL_RE = re.compile(r"^(/media/[a-f0-9]{32}\.(jpg|png|webp)|https://[^\s\"'<>]{1,500})$")
+
+# Minimum gap between two M-Pesa prompts for the same order while one is still pending
+STK_COOLDOWN_SECONDS = 25
+# Ask Daraja directly about a pending payment after this long (covers a missed callback)
+STK_QUERY_AFTER_SECONDS = 8
+EAT = timezone(timedelta(hours=3))  # Safaricom runs on East Africa Time
+
 MPESA_MODE = os.environ.get("MPESA_MODE", "mock").lower()
 MPESA_CONSUMER_KEY = os.environ.get("MPESA_CONSUMER_KEY", "")
 MPESA_CONSUMER_SECRET = os.environ.get("MPESA_CONSUMER_SECRET", "")
@@ -35,15 +47,19 @@ MPESA_PASSKEY = os.environ.get("MPESA_PASSKEY", "")
 MPESA_CALLBACK_URL = os.environ.get("MPESA_CALLBACK_URL", "https://example.com/api/payments/mpesa/callback")
 MPESA_CALLBACK_TOKEN = os.environ.get("MPESA_CALLBACK_TOKEN", "")
 MPESA_TRANSACTION_TYPE = os.environ.get("MPESA_TRANSACTION_TYPE", "CustomerPayBillOnline")
+# Only needed for Till numbers: MPESA_SHORTCODE is the store/head-office number, MPESA_PARTY_B the till number.
+MPESA_PARTY_B = os.environ.get("MPESA_PARTY_B", "")
 
 DARAJA_URLS = {
     "sandbox": {
         "oauth": "https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials",
         "stk": "https://sandbox.safaricom.co.ke/mpesa/stkpush/v1/processrequest",
+        "query": "https://sandbox.safaricom.co.ke/mpesa/stkpushquery/v1/query",
     },
     "production": {
         "oauth": "https://api.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials",
         "stk": "https://api.safaricom.co.ke/mpesa/stkpush/v1/processrequest",
+        "query": "https://api.safaricom.co.ke/mpesa/stkpushquery/v1/query",
     },
 }
 
@@ -159,6 +175,60 @@ def _normalize_seed_state(seed: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sniff_image(data: bytes) -> str | None:
+    """Return the file extension for a JPEG/PNG/WebP payload, judged by its header bytes."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _parse_product_fields(body: dict[str, Any], suppliers: list[dict[str, Any]], partial: bool) -> tuple[dict[str, Any], str | None]:
+    """Validate product fields from staff. Returns (clean_fields, error_message)."""
+    out: dict[str, Any] = {}
+    if not partial or "name" in body:
+        name = str(body.get("name", "")).strip()
+        if not name or len(name) > 80:
+            return {}, "Product name is required (up to 80 characters)."
+        out["name"] = name
+    if not partial or "supplier" in body:
+        sid = str(body.get("supplier", "")).strip()
+        if not any(str(s["id"]) == sid for s in suppliers):
+            return {}, "Choose a valid shop."
+        out["supplier"] = sid
+    for key, default, label in (("price", None, "Price"), ("cost", 0, "Cost"), ("stock", 0, "Stock"), ("low", 4, "Low-stock alert")):
+        if key in body:
+            try:
+                val = int(round(float(body[key])))
+            except (TypeError, ValueError, OverflowError):
+                return {}, f"{label} must be a number."
+            if val < 0 or val > 10_000_000:
+                return {}, f"{label} is out of range."
+            out[key] = val
+        elif not partial:
+            if default is None:
+                return {}, f"{label} is required."
+            out[key] = default
+    for key, maxlen, default in (("unit", 20, "Each"), ("cat", 40, "")):
+        if key in body:
+            out[key] = str(body[key]).strip()[:maxlen] or default
+        elif not partial:
+            out[key] = default
+    if "age" in body:
+        out["age"] = bool(body["age"])
+    elif not partial:
+        out["age"] = False
+    if "img" in body:
+        img = body["img"] or ""
+        if img and (not isinstance(img, str) or not IMG_URL_RE.match(img)):
+            return {}, "That photo link isn't valid. Upload the photo again."
+        out["img"] = img
+    return out, None
+
+
 class DarajaClient:
     def __init__(
         self,
@@ -169,6 +239,7 @@ class DarajaClient:
         passkey: str = MPESA_PASSKEY,
         callback_url: str = MPESA_CALLBACK_URL,
         transaction_type: str = MPESA_TRANSACTION_TYPE,
+        party_b: str = MPESA_PARTY_B,
     ):
         self.mode = mode
         self.consumer_key = consumer_key
@@ -177,6 +248,71 @@ class DarajaClient:
         self.passkey = passkey
         self.callback_url = callback_url
         self.transaction_type = transaction_type
+        self.party_b = party_b
+
+    def config_problem(self) -> str | None:
+        """Why real M-Pesa prompts can't be sent yet, or None when everything is in place."""
+        if self.mode == "mock":
+            return "M-Pesa is in test mode (MPESA_MODE=mock). No real prompts are sent."
+        if self.mode not in DARAJA_URLS:
+            return f"Unsupported MPESA_MODE '{self.mode}'. Use sandbox or production."
+        missing = [
+            name
+            for name, value in (
+                ("MPESA_CONSUMER_KEY", self.consumer_key),
+                ("MPESA_CONSUMER_SECRET", self.consumer_secret),
+                ("MPESA_PASSKEY", self.passkey),
+                ("MPESA_SHORTCODE", self.shortcode),
+                ("MPESA_CALLBACK_TOKEN", MPESA_CALLBACK_TOKEN),
+            )
+            if not value
+        ]
+        if missing:
+            return "Missing settings: " + ", ".join(missing) + "."
+        if not self.callback_url.startswith("https://") or "example.com" in self.callback_url:
+            return "MPESA_CALLBACK_URL must be your public https address ending in /api/payments/mpesa/callback?token=..."
+        if f"token={MPESA_CALLBACK_TOKEN}" not in self.callback_url:
+            return "MPESA_CALLBACK_URL must include ?token= followed by your MPESA_CALLBACK_TOKEN."
+        return None
+
+    def _password_and_timestamp(self) -> tuple[str, str]:
+        timestamp = datetime.now(EAT).strftime("%Y%m%d%H%M%S")
+        raw = f"{self.shortcode}{self.passkey}{timestamp}".encode("utf-8")
+        return base64.b64encode(raw).decode("ascii"), timestamp
+
+    def query_stk_status(self, checkout_request_id: str) -> dict[str, Any] | None:
+        """Ask Daraja how a prompt ended. None means the customer hasn't finished yet."""
+        if self.mode not in DARAJA_URLS:
+            return None
+        password, timestamp = self._password_and_timestamp()
+        payload = {
+            "BusinessShortCode": self.shortcode,
+            "Password": password,
+            "Timestamp": timestamp,
+            "CheckoutRequestID": checkout_request_id,
+        }
+        req = urllib.request.Request(
+            DARAJA_URLS[self.mode]["query"],
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self._get_access_token()}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            try:
+                err = json.loads(detail)
+            except ValueError:
+                err = {}
+            if err.get("errorCode") == "500.001.1001":  # "transaction is being processed"
+                return None
+            raise RuntimeError(f"Daraja STK query HTTP {exc.code}: {detail}") from exc
+        code = data.get("ResultCode")
+        if code in (None, ""):
+            return None
+        return {"code": int(code), "desc": str(data.get("ResultDesc", ""))}
 
     def _get_access_token(self) -> str:
         if not self.consumer_key or not self.consumer_secret:
@@ -204,9 +340,7 @@ class DarajaClient:
         if not self.passkey:
             raise RuntimeError("MPESA_PASSKEY must be set for sandbox/production mode.")
 
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-        password_raw = f"{self.shortcode}{self.passkey}{timestamp}".encode("utf-8")
-        password = base64.b64encode(password_raw).decode("ascii")
+        password, timestamp = self._password_and_timestamp()
         token = self._get_access_token()
 
         payload = {
@@ -216,7 +350,7 @@ class DarajaClient:
             "TransactionType": self.transaction_type,
             "Amount": int(amount),
             "PartyA": phone_254,
-            "PartyB": self.shortcode,
+            "PartyB": self.party_b or self.shortcode,
             "PhoneNumber": phone_254,
             "CallBackURL": self.callback_url,
             "AccountReference": account_ref[:12],
@@ -410,6 +544,15 @@ class Store:
             )
             conn.commit()
 
+    def set_mpesa_receipt(self, checkout_request_id: str, receipt: str) -> None:
+        with self.lock:
+            conn = self._connect()
+            conn.execute(
+                "UPDATE mpesa_transactions SET mpesa_receipt = ?, updated_at = ? WHERE checkout_request_id = ?",
+                (receipt, time.time(), checkout_request_id),
+            )
+            conn.commit()
+
     def issue_token(self) -> str:
         with self.lock:
             now = time.time()
@@ -516,6 +659,59 @@ def create_app(
     daraja = daraja_client or DarajaClient()
     app.config["STORE"] = store
     app.config["DARAJA"] = daraja
+    app.config["MAX_CONTENT_LENGTH"] = UPLOAD_MAX_BYTES + 2 * 1024 * 1024
+    upload_dir = (
+        Path(tempfile.gettempdir()) / "syokicart-uploads"
+        if resolved_db == ":memory:"
+        else Path(resolved_db).resolve().parent / "uploads"
+    )
+    last_query_at: dict[str, float] = {}
+
+    @app.errorhandler(413)
+    def too_large(_exc):
+        return jsonify({"error": "That file is too large. Photos can be up to 6 MB."}), 413
+
+    def apply_payment_result(checkout_id: str, result_code: int, result_desc: str, receipt: str, raw: dict[str, Any]):
+        """Record how a prompt ended. Safe to call twice (callback and status check can race)."""
+        with store.lock:
+            tx = store.get_mpesa_tx_by_checkout_id(checkout_id)
+            if not tx:
+                return None
+            state = store.read_state()
+            order = next((o for o in state["orders"] if o["id"] == tx["order_id"]), None)
+
+            if tx["status"] in ("Paid", "Failed"):
+                # A status check may have confirmed payment before the callback brought the receipt.
+                if tx["status"] == "Paid" and receipt and not tx.get("mpesa_receipt"):
+                    store.set_mpesa_receipt(checkout_id, receipt)
+                    if order is not None:
+                        order["mpesaReceipt"] = receipt
+                        store.write_state(state)
+                return store.get_mpesa_tx_by_checkout_id(checkout_id)
+
+            new_status = "Paid" if result_code == 0 else "Failed"
+            store.update_mpesa_tx_result(
+                checkout_request_id=checkout_id,
+                status=new_status,
+                result_code=result_code,
+                result_desc=result_desc,
+                mpesa_receipt=receipt or None,
+                raw_callback=raw,
+            )
+            if order is not None:
+                latest = store.get_latest_mpesa_tx_for_order(order["id"])
+                is_latest = latest is not None and latest["checkout_request_id"] == checkout_id
+                if new_status == "Paid":
+                    order["paymentStatus"] = "Paid"
+                    order["mpesaReceipt"] = receipt
+                    if int(order.get("status", 0)) == 0:
+                        order["status"] = 1
+                    store.write_state(state)
+                elif is_latest and order.get("paymentStatus") != "Paid":
+                    # An older prompt timing out must not mark an order failed while a newer one is open.
+                    order["paymentStatus"] = "Failed"
+                    store.write_state(state)
+            return store.get_mpesa_tx_by_checkout_id(checkout_id)
 
     def staff_required(fn):
         @wraps(fn)
@@ -532,7 +728,7 @@ def create_app(
 
     @app.get("/api/health")
     def health():
-        return jsonify({"status": "ok", "mpesaMode": daraja.mode})
+        return jsonify({"status": "ok", "mpesaMode": daraja.mode, "mpesaReady": daraja.config_problem() is None})
 
     @app.get("/api/catalog")
     def get_catalog():
@@ -749,6 +945,11 @@ def create_app(
         if not order_id:
             return jsonify({"error": "orderId is required."}), 400
 
+        problem = daraja.config_problem()
+        if problem and daraja.mode != "mock":
+            app.logger.error("M-Pesa is not ready: %s", problem)
+            return jsonify({"error": "M-Pesa payment isn't available right now. Please choose Cash on delivery or try again later."}), 503
+
         with store.lock:
             owner = store.get_order_owner(order_id)
             if owner is None:
@@ -762,6 +963,12 @@ def create_app(
                 return jsonify({"error": "Order not found."}), 404
             if order.get("paymentStatus") == "Paid":
                 return jsonify({"error": "Order is already paid."}), 409
+
+            last = store.get_latest_mpesa_tx_for_order(order_id)
+            if last and last["status"] == "Pending":
+                wait = int(STK_COOLDOWN_SECONDS - (time.time() - last["created_at"])) + 1
+                if wait > 0:
+                    return jsonify({"error": f"A prompt was just sent. Wait {wait} seconds before asking again.", "retryAfter": wait}), 429
 
             raw_phone = str(body.get("phone") or order.get("phone") or "").strip()
             try:
@@ -780,13 +987,15 @@ def create_app(
                 account_ref=order_id,
                 desc="SyokiCart",
             )
-        except RuntimeError as exc:
-            return jsonify({"error": str(exc)}), 502
+        except (RuntimeError, OSError, ValueError) as exc:
+            app.logger.error("STK push failed for %s: %s", order_id, exc)
+            return jsonify({"error": "We couldn't send the M-Pesa prompt. Check the number and try again."}), 502
 
         checkout_id = str(daraja_resp.get("CheckoutRequestID", ""))
         merchant_id = str(daraja_resp.get("MerchantRequestID", ""))
         if not checkout_id:
-            return jsonify({"error": "Daraja response missing CheckoutRequestID.", "daraja": daraja_resp}), 502
+            app.logger.error("Daraja response missing CheckoutRequestID for %s: %s", order_id, daraja_resp)
+            return jsonify({"error": "M-Pesa did not accept the request. Please try again."}), 502
 
         with store.lock:
             store.record_mpesa_init(
@@ -800,6 +1009,7 @@ def create_app(
             order = next((o for o in state["orders"] if o["id"] == order_id), None)
             if order:
                 order["paymentStatus"] = "Pending"
+                order["phone"] = order.get("phone") or phone_254
                 store.write_state(state)
 
         return jsonify(
@@ -809,6 +1019,9 @@ def create_app(
                 "merchantRequestId": merchant_id,
                 "customerMessage": daraja_resp.get("CustomerMessage", "STK Push sent."),
                 "mode": daraja.mode,
+                "phone": phone_254,
+                "amount": amount,
+                "cooldown": STK_COOLDOWN_SECONDS,
             }
         )
 
@@ -842,34 +1055,9 @@ def create_app(
         }
         receipt = str(meta_map.get("MpesaReceiptNumber") or "")
 
-        with store.lock:
-            tx = store.get_mpesa_tx_by_checkout_id(checkout_id)
-            if not tx:
-                return jsonify({"ResultCode": 1, "ResultDesc": "Unknown CheckoutRequestID"}), 404
-
-            if tx["status"] in ("Paid", "Failed"):
-                return jsonify({"ResultCode": 0, "ResultDesc": "Already processed"})
-
-            new_status = "Paid" if result_code == 0 else "Failed"
-            store.update_mpesa_tx_result(
-                checkout_request_id=checkout_id,
-                status=new_status,
-                result_code=result_code,
-                result_desc=result_desc,
-                mpesa_receipt=receipt or None,
-                raw_callback=payload,
-            )
-
-            state = store.read_state()
-            order = next((o for o in state["orders"] if o["id"] == tx["order_id"]), None)
-            if order:
-                order["paymentStatus"] = new_status
-                if new_status == "Paid":
-                    order["mpesaReceipt"] = receipt
-                    if int(order.get("status", 0)) == 0:
-                        order["status"] = 1
-                store.write_state(state)
-
+        tx = apply_payment_result(checkout_id, result_code, result_desc, receipt, payload)
+        if tx is None:
+            return jsonify({"ResultCode": 1, "ResultDesc": "Unknown CheckoutRequestID"}), 404
         return jsonify({"ResultCode": 0, "ResultDesc": "Accepted"})
 
     @app.get("/api/payments/mpesa/status/<order_id>")
@@ -884,7 +1072,23 @@ def create_app(
                 return jsonify({"error": "Order not found."}), 404
             if owner != customer_key:
                 return jsonify({"error": "Forbidden."}), 403
+            tx = store.get_latest_mpesa_tx_for_order(order_id)
 
+        # If Safaricom's callback is late or lost, ask Daraja directly (outside the lock: it's a network call).
+        if tx and tx["status"] == "Pending" and daraja.mode in DARAJA_URLS:
+            now = time.time()
+            cid = tx["checkout_request_id"]
+            if now - tx["created_at"] >= STK_QUERY_AFTER_SECONDS and now - last_query_at.get(cid, 0) >= 5:
+                last_query_at[cid] = now
+                try:
+                    outcome = daraja.query_stk_status(cid)
+                except (RuntimeError, OSError, ValueError) as exc:
+                    app.logger.warning("STK query failed for %s: %s", order_id, exc)
+                    outcome = None
+                if outcome is not None:
+                    apply_payment_result(cid, outcome["code"], outcome["desc"], "", {"query": outcome})
+
+        with store.lock:
             state = store.read_state()
             order = next((o for o in state["orders"] if o["id"] == order_id), None)
             tx = store.get_latest_mpesa_tx_for_order(order_id)
@@ -897,11 +1101,13 @@ def create_app(
                     "paymentStatus": order.get("paymentStatus", "Unpaid"),
                     "mpesaReceipt": order.get("mpesaReceipt", ""),
                     "orderStatus": int(order.get("status", 0)),
+                    "mode": daraja.mode,
                     "transaction": {
                         "checkoutRequestId": tx["checkout_request_id"],
                         "status": tx["status"],
                         "resultCode": tx["result_code"],
                         "resultDesc": tx["result_desc"],
+                        "ageSeconds": int(time.time() - tx["created_at"]),
                     }
                     if tx
                     else None,
@@ -952,6 +1158,9 @@ def create_app(
                         return jsonify({"error": "Product stock cannot be negative."}), 400
                     if float(p.get("price", 0)) < 0:
                         return jsonify({"error": "Product price cannot be negative."}), 400
+                    img = p.get("img")
+                    if img and (not isinstance(img, str) or not IMG_URL_RE.match(img)):
+                        return jsonify({"error": "Invalid product photo link."}), 400
                 current["products"] = body["products"]
 
             if "orders" in body:
@@ -961,7 +1170,25 @@ def create_app(
                     st = int(o.get("status", 0))
                     if st < 0 or st > MAX_STATUS:
                         return jsonify({"error": "Invalid order status."}), 400
-                current["orders"] = body["orders"]
+                # Payment fields are owned by the M-Pesa flow, and orders placed since this staff screen
+                # last synced must not be dropped by a stale save.
+                server_orders = {o["id"]: o for o in current["orders"]}
+                incoming_ids = {o["id"] for o in body["orders"]}
+                kept = []
+                for o in body["orders"]:
+                    srv = server_orders.get(o["id"])
+                    if not srv:
+                        continue  # cancelled or reset on the server since this screen synced
+                    for key in ("paymentStatus", "mpesaReceipt"):
+                        if key in srv:
+                            o[key] = srv[key]
+                        else:
+                            o.pop(key, None)
+                    if srv.get("paymentStatus") == "Paid" and int(o.get("status", 0)) == 0 and int(srv.get("status", 0)) > 0:
+                        o["status"] = srv["status"]
+                    kept.append(o)
+                newer = [o for oid, o in server_orders.items() if oid not in incoming_ids]
+                current["orders"] = newer + kept
 
             if "reorders" in body:
                 current["reorders"] = body["reorders"]
@@ -974,6 +1201,83 @@ def create_app(
 
             store.write_state(current)
             return jsonify(current)
+
+    @app.get("/api/staff/mpesa")
+    @staff_required
+    def staff_mpesa_check():
+        problem = daraja.config_problem()
+        return jsonify({"mode": daraja.mode, "ready": problem is None, "problem": problem})
+
+    @app.post("/api/staff/upload")
+    @staff_required
+    def upload_photo():
+        f = request.files.get("photo")
+        if f is None:
+            return jsonify({"error": "Choose a photo to upload."}), 400
+        data = f.read(UPLOAD_MAX_BYTES + 1)
+        if not data:
+            return jsonify({"error": "That photo is empty."}), 400
+        if len(data) > UPLOAD_MAX_BYTES:
+            return jsonify({"error": "That photo is too large. Photos can be up to 6 MB."}), 413
+        ext = _sniff_image(data)
+        if not ext:
+            return jsonify({"error": "Use a JPG, PNG or WebP photo."}), 415
+        name = f"{uuid.uuid4().hex}.{ext}"
+        try:
+            upload_dir.mkdir(parents=True, exist_ok=True)
+            (upload_dir / name).write_bytes(data)
+        except OSError as exc:
+            app.logger.error("Could not save upload in %s: %s", upload_dir, exc)
+            return jsonify({"error": "The server couldn't save the photo. Check that its storage is writable."}), 500
+        return jsonify({"url": f"/media/{name}"}), 201
+
+    @app.get("/media/<name>")
+    def media(name: str):
+        if not IMG_NAME_RE.match(name):
+            return jsonify({"error": "Not found."}), 404
+        resp = send_from_directory(upload_dir, name, max_age=31536000)
+        resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        return resp
+
+    @app.post("/api/staff/products")
+    @staff_required
+    def create_product():
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Invalid product payload."}), 400
+        with store.lock:
+            state = store.read_state()
+            fields, err = _parse_product_fields(body, state["suppliers"], partial=False)
+            if err:
+                return jsonify({"error": err}), 400
+            new_id = max((int(p["id"]) for p in state["products"]), default=0) + 1
+            product = {"id": new_id, **fields}
+            if not product.get("img"):
+                product.pop("img", None)
+            state["products"].append(product)
+            store.write_state(state)
+        return jsonify(product), 201
+
+    @app.patch("/api/staff/products/<int:product_id>")
+    @staff_required
+    def update_product(product_id: int):
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Invalid product payload."}), 400
+        with store.lock:
+            state = store.read_state()
+            product = next((p for p in state["products"] if int(p["id"]) == product_id), None)
+            if product is None:
+                return jsonify({"error": "Product not found."}), 404
+            fields, err = _parse_product_fields(body, state["suppliers"], partial=True)
+            if err:
+                return jsonify({"error": err}), 400
+            product.update(fields)
+            if not product.get("img"):
+                product.pop("img", None)
+            store.write_state(state)
+            return jsonify(product)
 
     @app.post("/api/staff/reset")
     @staff_required
