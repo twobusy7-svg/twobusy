@@ -1,4 +1,5 @@
 import base64
+import hmac
 import json
 import os
 import random
@@ -15,7 +16,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, g, jsonify, request, send_from_directory
+from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = Path(__file__).resolve().parent
 HTML_FILE = os.environ.get("SYOKI_HTML_FILE", "syokicart-platform-v7.html")
@@ -27,6 +29,11 @@ PROMO_CODES = {"SYOKI10": 0.10}
 VALID_PAYMENTS = {"M-Pesa", "Card", "Cash on delivery"}
 VALID_ZONES = {80, 150, 250}
 MAX_STATUS = 4
+ROLES = ("admin", "store_manager", "rider")
+# The shared passcode still works as a break-glass admin login. Set SYOKI_DISABLE_PASSCODE=1 once
+# real admin accounts exist.
+PASSCODE_DISABLED = os.environ.get("SYOKI_DISABLE_PASSCODE") == "1"
+PASSCODE_ADMIN = {"id": "passcode", "name": "Admin", "phone": "", "role": "admin", "supplierId": None, "active": True}
 
 # Product photos
 UPLOAD_MAX_BYTES = 6 * 1024 * 1024
@@ -86,6 +93,13 @@ def normalize_kenya_phone(raw_phone: str) -> str:
     return digits
 
 
+def _normalize_phone(raw_phone: str) -> str:
+    try:
+        return normalize_kenya_phone(raw_phone)
+    except ValueError:
+        return ""
+
+
 def _load_seed_from_html(html_path: Path) -> dict[str, Any]:
     if not html_path.exists():
         return {"suppliers": [], "products": [], "roads": []}
@@ -120,6 +134,38 @@ def _load_seed_from_html(html_path: Path) -> dict[str, Any]:
                 if depth == 0:
                     return json.loads(content[json_start : idx + 1])
     return {"suppliers": [], "products": [], "roads": []}
+
+
+_PUBLIC_HTML_CACHE: dict[str, Any] = {"key": None, "html": ""}
+
+
+def _strip_seed_contacts(html: str) -> str:
+    """Blank every shop phone number in the SEED data embedded in the page.
+
+    The HTML file on disk keeps the numbers (the backend seeds staff data from it), but the copy
+    sent to browsers must not carry them: customers never need shop contacts, and anyone can
+    read the page source. Staff still get the numbers from /api/staff/state after logging in.
+    """
+    start = html.find("const SEED=")
+    json_start = html.find("{", start) if start != -1 else -1
+    if json_start == -1:
+        return html
+    try:
+        seed, end = json.JSONDecoder().raw_decode(html, json_start)
+    except ValueError:
+        return html
+    for supplier in seed.get("suppliers", []):
+        supplier["phone"] = ""
+    return html[:json_start] + json.dumps(seed, ensure_ascii=False) + html[end:]
+
+
+def _public_html(html_path: Path) -> str:
+    stat = html_path.stat()
+    key = (str(html_path), stat.st_mtime_ns, stat.st_size)
+    if _PUBLIC_HTML_CACHE["key"] != key:
+        _PUBLIC_HTML_CACHE["html"] = _strip_seed_contacts(html_path.read_text(encoding="utf-8"))
+        _PUBLIC_HTML_CACHE["key"] = key
+    return _PUBLIC_HTML_CACHE["html"]
 
 
 def _normalize_seed_state(seed: dict[str, Any]) -> dict[str, Any]:
@@ -378,12 +424,13 @@ class Store:
         self.db_path = db_path
         self.seed_data = seed_data
         self.lock = threading.RLock()
-        self.tokens: dict[str, float] = {}
+        self.tokens: dict[str, tuple[float, dict[str, Any]]] = {}
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_db()
+        self._init_users()
 
     def _connect(self) -> sqlite3.Connection:
         return self._conn
@@ -553,26 +600,100 @@ class Store:
             )
             conn.commit()
 
-    def issue_token(self) -> str:
+    def issue_token(self, user: dict[str, Any] | None = None) -> str:
         with self.lock:
             now = time.time()
-            for k in [k for k, exp in self.tokens.items() if exp <= now]:
+            for k in [k for k, (exp, _) in self.tokens.items() if exp <= now]:
                 del self.tokens[k]
             token = uuid.uuid4().hex
-            self.tokens[token] = now + TOKEN_TTL_SECONDS
+            self.tokens[token] = (now + TOKEN_TTL_SECONDS, user or PASSCODE_ADMIN)
             return token
 
-    def verify_token(self, token: str | None) -> bool:
+    def token_user(self, token: str | None) -> dict[str, Any] | None:
         if not token:
-            return False
+            return None
         with self.lock:
-            exp = self.tokens.get(token)
-            if exp is None:
-                return False
+            entry = self.tokens.get(token)
+            if entry is None:
+                return None
+            exp, user = entry
             if exp <= time.time():
                 del self.tokens[token]
-                return False
-            return True
+                return None
+            if user["id"].startswith("usr_"):
+                # Accounts are re-read on every request, so suspending someone or changing their
+                # role or shop takes effect immediately.
+                fresh = self.get_user(user["id"])
+                if not fresh or not fresh["active"]:
+                    del self.tokens[token]
+                    return None
+                return fresh
+            return user
+
+    def verify_token(self, token: str | None) -> bool:
+        return self.token_user(token) is not None
+
+    def _init_users(self) -> None:
+        with self.lock:
+            conn = self._connect()
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+                "phone TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL, "
+                "supplier_id TEXT, is_active INTEGER NOT NULL DEFAULT 1, created_at REAL NOT NULL)"
+            )
+            conn.commit()
+
+    @staticmethod
+    def _user(r: sqlite3.Row) -> dict[str, Any]:
+        return {"id": r["id"], "name": r["name"], "phone": r["phone"], "role": r["role"],
+                "supplierId": r["supplier_id"], "active": bool(r["is_active"])}
+
+    def get_user(self, uid: str) -> dict[str, Any] | None:
+        with self.lock:
+            r = self._connect().execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+            return self._user(r) if r else None
+
+    def find_login(self, phone: str) -> tuple[dict[str, Any], str] | None:
+        with self.lock:
+            r = self._connect().execute("SELECT * FROM users WHERE phone = ?", (phone,)).fetchone()
+            return (self._user(r), r["password_hash"]) if r else None
+
+    def list_users(self) -> list[dict[str, Any]]:
+        with self.lock:
+            rows = self._connect().execute("SELECT * FROM users ORDER BY created_at").fetchall()
+            return [self._user(r) for r in rows]
+
+    def add_user(self, name: str, phone: str, password: str, role: str, supplier_id: str | None) -> dict[str, Any]:
+        uid = "usr_" + uuid.uuid4().hex[:10]
+        with self.lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO users (id, name, phone, password_hash, role, supplier_id, is_active, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, 1, ?)",
+                    (uid, name, phone, generate_password_hash(password), role, supplier_id, time.time()),
+                )
+                conn.commit()
+            except sqlite3.IntegrityError:
+                raise ValueError("That phone number already has an account.")
+            return self.get_user(uid)  # type: ignore[return-value]
+
+    def update_user(self, uid: str, **f: Any) -> dict[str, Any] | None:
+        cols = {"name": "name", "active": "is_active", "supplier_id": "supplier_id"}
+        sets, vals = [], []
+        for k, col in cols.items():
+            if k in f:
+                sets.append(f"{col} = ?")
+                vals.append(int(f[k]) if k == "active" else f[k])
+        if f.get("password"):
+            sets.append("password_hash = ?")
+            vals.append(generate_password_hash(f["password"]))
+        with self.lock:
+            if sets:
+                conn = self._connect()
+                conn.execute(f"UPDATE users SET {', '.join(sets)} WHERE id = ?", (*vals, uid))
+                conn.commit()
+            return self.get_user(uid)
 
 
 def _public_supplier(s: dict[str, Any]) -> dict[str, Any]:
@@ -638,6 +759,36 @@ def _customer_order(o: dict[str, Any]) -> dict[str, Any]:
         "otp": o.get("otp", ""),
         "createdAt": o.get("createdAt", ""),
     }
+
+
+def _order_view(o: dict[str, Any], user: dict[str, Any]) -> dict[str, Any]:
+    """An order as a given staff member may see it: only admins see the delivery code, and shops
+    never see the customer's phone number."""
+    v = dict(o)
+    if user["role"] != "admin":
+        v.pop("otp", None)
+    if user["role"] == "store_manager" or (user["role"] == "rider" and o.get("riderId") != user["id"]):
+        v.pop("phone", None)  # shops never get it; riders only once the delivery is theirs
+    return v
+
+
+def _state_for(user: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    role, uid, sid = user["role"], user["id"], user["supplierId"]
+    if role == "admin":
+        view = state
+    elif role == "store_manager":
+        view = {**state, "reorders": [],
+                "suppliers": [_public_supplier(s) for s in state["suppliers"] if s["id"] == sid],
+                "products": [p for p in state["products"] if p["supplier"] == sid],
+                "orders": [o for o in state["orders"] if o["supplier"] == sid]}
+    else:
+        # Riders see their own deliveries plus orders that are ready and still unclaimed.
+        view = {**state, "reorders": [], "suppliers": [], "products": [],
+                "orders": [o for o in state["orders"]
+                           if o.get("riderId") == uid or (int(o.get("status", 0)) == 2 and not o.get("riderId"))]}
+    out = {**view, "orders": [_order_view(o, user) for o in view["orders"]]}
+    out.update(role=role, name=user["name"], userId=uid, supplierId=sid)
+    return out
 
 
 def _extract_bearer_token() -> str | None:
@@ -716,15 +867,40 @@ def create_app(
     def staff_required(fn):
         @wraps(fn)
         def wrapper(*args, **kwargs):
-            if not store.verify_token(_extract_bearer_token()):
+            user = store.token_user(_extract_bearer_token())
+            if not user:
                 return jsonify({"error": "Staff login required."}), 401
+            g.staff = user
             return fn(*args, **kwargs)
 
         return wrapper
 
+    def roles(*allowed):
+        def deco(fn):
+            @wraps(fn)
+            @staff_required
+            def wrapper(*args, **kwargs):
+                if g.staff["role"] not in allowed:
+                    return jsonify({"error": "Your account cannot do that."}), 403
+                return fn(*args, **kwargs)
+
+            return wrapper
+
+        return deco
+
+    login_fails: dict[str, list[float]] = {}
+
+    def too_many_attempts(key: str) -> bool:
+        now = time.time()
+        recent = [t for t in login_fails.get(key, []) if now - t < 300]
+        login_fails[key] = recent
+        return len(recent) >= 5
+
     @app.get("/")
     def index():
-        return send_from_directory(BASE_DIR, HTML_FILE)
+        resp = Response(_public_html(BASE_DIR / HTML_FILE), mimetype="text/html")
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
 
     @app.get("/api/health")
     def health():
@@ -1117,18 +1293,34 @@ def create_app(
     @app.post("/api/staff/login")
     def staff_login():
         body = request.get_json(silent=True)
-        passcode = body.get("passcode", "") if isinstance(body, dict) else ""
-        if not passcode or passcode != STAFF_PASSCODE:
+        body = body if isinstance(body, dict) else {}
+        ident, password = str(body.get("identifier", "")).strip(), str(body.get("password", ""))
+        if ident or password:
+            phone = _normalize_phone(ident)
+            key = phone or ident.lower()
+            if too_many_attempts(key):
+                return jsonify({"error": "Too many attempts. Wait a few minutes and try again."}), 429
+            found = store.find_login(phone) if phone else None
+            if not found or not found[0]["active"] or not check_password_hash(found[1], password):
+                login_fails.setdefault(key, []).append(time.time())
+                return jsonify({"error": "Wrong phone number or password."}), 401
+            user = found[0]
+            return jsonify({"token": store.issue_token(user), "role": user["role"], "name": user["name"]})
+        passcode = str(body.get("passcode", ""))
+        if too_many_attempts("passcode"):
+            return jsonify({"error": "Too many attempts. Wait a few minutes and try again."}), 429
+        if PASSCODE_DISABLED or not passcode or passcode != STAFF_PASSCODE:
+            login_fails.setdefault("passcode", []).append(time.time())
             return jsonify({"error": "Invalid staff passcode."}), 401
-        return jsonify({"token": store.issue_token()})
+        return jsonify({"token": store.issue_token(), "role": "admin", "name": "Admin"})
 
     @app.get("/api/staff/state")
     @staff_required
     def get_staff_state():
-        return jsonify(store.read_state())
+        return jsonify(_state_for(g.staff, store.read_state()))
 
     @app.put("/api/staff/state")
-    @staff_required
+    @roles("admin")
     def put_staff_state():
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
@@ -1179,7 +1371,7 @@ def create_app(
                     srv = server_orders.get(o["id"])
                     if not srv:
                         continue  # cancelled or reset on the server since this screen synced
-                    for key in ("paymentStatus", "mpesaReceipt"):
+                    for key in ("paymentStatus", "mpesaReceipt", "status", "rider", "riderId", "events"):
                         if key in srv:
                             o[key] = srv[key]
                         else:
@@ -1203,13 +1395,13 @@ def create_app(
             return jsonify(current)
 
     @app.get("/api/staff/mpesa")
-    @staff_required
+    @roles("admin")
     def staff_mpesa_check():
         problem = daraja.config_problem()
         return jsonify({"mode": daraja.mode, "ready": problem is None, "problem": problem})
 
     @app.post("/api/staff/upload")
-    @staff_required
+    @roles("admin", "store_manager")
     def upload_photo():
         f = request.files.get("photo")
         if f is None:
@@ -1241,11 +1433,13 @@ def create_app(
         return resp
 
     @app.post("/api/staff/products")
-    @staff_required
+    @roles("admin", "store_manager")
     def create_product():
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "Invalid product payload."}), 400
+        if g.staff["role"] == "store_manager":
+            body["supplier"] = g.staff["supplierId"]
         with store.lock:
             state = store.read_state()
             fields, err = _parse_product_fields(body, state["suppliers"], partial=False)
@@ -1260,7 +1454,7 @@ def create_app(
         return jsonify(product), 201
 
     @app.patch("/api/staff/products/<int:product_id>")
-    @staff_required
+    @roles("admin", "store_manager")
     def update_product(product_id: int):
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
@@ -1268,8 +1462,10 @@ def create_app(
         with store.lock:
             state = store.read_state()
             product = next((p for p in state["products"] if int(p["id"]) == product_id), None)
-            if product is None:
+            if product is None or (g.staff["role"] == "store_manager" and product["supplier"] != g.staff["supplierId"]):
                 return jsonify({"error": "Product not found."}), 404
+            if g.staff["role"] == "store_manager":
+                body["supplier"] = g.staff["supplierId"]
             fields, err = _parse_product_fields(body, state["suppliers"], partial=True)
             if err:
                 return jsonify({"error": err}), 400
@@ -1279,8 +1475,113 @@ def create_app(
             store.write_state(state)
             return jsonify(product)
 
-    @app.post("/api/staff/reset")
+    @app.post("/api/staff/orders/<order_id>/action")
     @staff_required
+    def order_action(order_id: str):
+        user, role = g.staff, g.staff["role"]
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        action = str(body.get("action", ""))
+
+        def no(msg: str, code: int = 409):
+            return jsonify({"error": msg}), code
+
+        with store.lock:
+            state = store.read_state()
+            o = next((x for x in state["orders"] if x["id"] == order_id), None)
+            if not o or (role == "store_manager" and o["supplier"] != user["supplierId"]) or (
+                role == "rider" and o.get("riderId") != user["id"] and not (int(o.get("status", 0)) == 2 and not o.get("riderId"))
+            ):
+                return no("Order not found.", 404)
+            st = int(o.get("status", 0))
+            if action in ("accept", "pick"):
+                if role not in ("admin", "store_manager"):
+                    return no("Only the shop or an admin can do that.", 403)
+                if st != (0 if action == "accept" else 1):
+                    return no("This order is not at that step.")
+                o["status"] = st + 1
+            elif action == "claim":
+                if role != "rider":
+                    return no("Only riders can claim orders.", 403)
+                if st != 2 or o.get("riderId"):
+                    return no("This order is not available to claim.")
+                o["riderId"], o["rider"] = user["id"], user["name"]
+            elif action == "assign":
+                if role != "admin":
+                    return no("Only an admin can assign riders.", 403)
+                rider = store.get_user(str(body.get("riderId", "")))
+                if st >= 4 or not rider or rider["role"] != "rider" or not rider["active"]:
+                    return no("Choose an active rider for an open order.", 400)
+                o["riderId"], o["rider"] = rider["id"], rider["name"]
+            elif action in ("depart", "deliver"):
+                if role not in ("admin", "rider"):
+                    return no("Only the rider or an admin can do that.", 403)
+                if role == "rider" and o.get("riderId") != user["id"]:
+                    return no("This order is assigned to another rider.", 403)
+                if action == "depart":
+                    if st != 2 or not o.get("riderId"):
+                        return no("The order must be ready and have a rider.")
+                    o["status"] = 3
+                else:
+                    if st != 3:
+                        return no("The order is not out for delivery.")
+                    entered = str(body.get("otp", "")).strip()
+                    if not entered or not hmac.compare_digest(entered, str(o.get("otp", ""))):
+                        return no("Incorrect delivery code.", 400)
+                    o["status"] = 4
+            else:
+                return no("Unknown action.", 400)
+            o.setdefault("events", []).append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                               "by": user["id"], "byName": user["name"], "role": role,
+                                               "action": action, "status": int(o["status"])})
+            store.write_state(state)
+            return jsonify({"order": _order_view(o, user)})
+
+    @app.get("/api/staff/users")
+    @roles("admin")
+    def list_staff_users():
+        return jsonify({"users": store.list_users()})
+
+    @app.post("/api/staff/users")
+    @roles("admin")
+    def create_staff_user():
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        name, role = str(body.get("name", "")).strip(), str(body.get("role", ""))
+        phone, password = _normalize_phone(str(body.get("phone", ""))), str(body.get("password", ""))
+        sid = str(body.get("supplierId") or "") or None
+        if not name or role not in ROLES:
+            return jsonify({"error": "Enter a name and choose a role."}), 400
+        if not phone:
+            return jsonify({"error": "Enter a valid Kenyan phone number."}), 400
+        if len(password) < 8:
+            return jsonify({"error": "Passwords need at least 8 characters."}), 400
+        if role == "store_manager" and not any(s["id"] == sid for s in store.read_state()["suppliers"]):
+            return jsonify({"error": "Choose the shop this manager runs."}), 400
+        try:
+            return jsonify(store.add_user(name, phone, password, role, sid if role == "store_manager" else None)), 201
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 409
+
+    @app.patch("/api/staff/users/<uid>")
+    @roles("admin")
+    def update_staff_user(uid: str):
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        fields: dict[str, Any] = {}
+        if "active" in body:
+            fields["active"] = bool(body["active"])
+        if "name" in body and str(body["name"]).strip():
+            fields["name"] = str(body["name"]).strip()
+        if body.get("password"):
+            if len(str(body["password"])) < 8:
+                return jsonify({"error": "Passwords need at least 8 characters."}), 400
+            fields["password"] = str(body["password"])
+        user = store.update_user(uid, **fields)
+        return (jsonify(user), 200) if user else (jsonify({"error": "User not found."}), 404)
+
+    @app.post("/api/staff/reset")
+    @roles("admin")
     def staff_reset():
         return jsonify(store.reset_state())
 

@@ -1,3 +1,4 @@
+import re
 import pytest
 from app import create_app
 
@@ -460,3 +461,84 @@ def test_upload_reports_unwritable_storage_clearly(tmp_path):
     c = flask_app.test_client()
     res = _upload(c, _staff_headers(c), JPEG_BYTES)
     assert res.status_code == 500 and "couldn't save" in res.get_json()["error"]
+
+
+def test_public_pages_carry_no_shop_phone_numbers_but_staff_still_do(client):
+    page = client.get("/").get_data(as_text=True)
+    assert "const SEED=" in page
+    assert not re.search(r'"phone": "[^"]', page)
+
+    catalog = client.get("/api/catalog").get_json()
+    assert all("phone" not in s for s in catalog["suppliers"])
+
+    token = client.post("/api/staff/login", json={"passcode": "syoki-staff-2026"}).get_json()["token"]
+    state = client.get("/api/staff/state", headers={"Authorization": f"Bearer {token}"}).get_json()
+    assert any(s["phone"] for s in state["suppliers"])
+
+
+def test_store_and_rider_accounts_only_see_and_do_their_own_work(client):
+    admin = {"Authorization": "Bearer " + client.post("/api/staff/login", json={"passcode": "syoki-staff-2026"}).get_json()["token"]}
+    mk = lambda **b: client.post("/api/staff/users", headers=admin, json=b)
+    assert mk(name="Short", phone="0712000001", password="short", role="rider").status_code == 400
+    store_u = mk(name="Salon", phone="0712000001", password="salon-pass-1", role="store_manager", supplierId="SUP-001").get_json()
+    rider_u = mk(name="Rider One", phone="0712000002", password="rider-pass-1", role="rider").get_json()
+    other = mk(name="Rider Two", phone="0712000003", password="rider-pass-2", role="rider").get_json()
+    assert mk(name="Dup", phone="0712000002", password="another-pass-1", role="rider").status_code == 409
+
+    def login(phone, pw):
+        r = client.post("/api/staff/login", json={"identifier": phone, "password": pw})
+        return r, {"Authorization": "Bearer " + (r.get_json().get("token") or "")}
+
+    assert login("0712000001", "wrong")[0].status_code == 401
+    store_h, rider_h, other_h = login("0712000001", "salon-pass-1")[1], login("0712000002", "rider-pass-1")[1], login("0712000003", "rider-pass-2")[1]
+
+    # Product 1 is Manicure (SUP-001); product 76 is Chapati (SUP-016)
+    place = lambda pid, key: client.post("/api/orders", headers={"X-Customer-Key": key}, json={
+        "items": [{"id": pid, "qty": 1}], "address": {"road": "Katani Rd", "lm": "Gate B", "fee": 80},
+        "phone": "0712345678", "pay": "Cash on delivery"})
+    mine = place(1, "c1").get_json()["order"]
+    theirs = client.post("/api/orders", headers={"X-Customer-Key": "c2"}, json={
+        "items": [{"id": 76, "qty": 10}], "address": {"road": "Katani Rd", "lm": "Gate B", "fee": 80},
+        "phone": "0712345678", "pay": "Cash on delivery"}).get_json()["order"]
+    act = lambda h, oid, **b: client.post(f"/api/staff/orders/{oid}/action", headers=h, json=b)
+
+    st = client.get("/api/staff/state", headers=store_h).get_json()
+    assert st["role"] == "store_manager"
+    assert [o["id"] for o in st["orders"]] == [mine["id"]]
+    assert {p["supplier"] for p in st["products"]} == {"SUP-001"} and len(st["suppliers"]) == 1
+    assert "otp" not in st["orders"][0] and "phone" not in st["orders"][0]
+    assert act(store_h, theirs["id"], action="accept").status_code == 404
+    assert client.put("/api/staff/state", headers=store_h, json=st).status_code == 403
+    assert client.post("/api/staff/reset", headers=store_h, json={}).status_code == 403
+    assert client.get("/api/staff/users", headers=store_h).status_code == 403
+    assert client.patch("/api/staff/products/76", headers=store_h, json={"stock": 1}).status_code == 404
+
+    assert act(store_h, mine["id"], action="pick").status_code == 409          # must accept first
+    assert act(store_h, mine["id"], action="accept").status_code == 200
+    assert act(store_h, mine["id"], action="pick").status_code == 200
+    assert act(store_h, mine["id"], action="depart").status_code == 403
+
+    pool = client.get("/api/staff/state", headers=rider_h).get_json()
+    assert [o["id"] for o in pool["orders"]] == [mine["id"]] and pool["products"] == [] and "otp" not in pool["orders"][0]
+    assert act(rider_h, mine["id"], action="claim").status_code == 200
+    assert client.get("/api/staff/state", headers=other_h).get_json()["orders"] == []
+    assert act(other_h, mine["id"], action="depart").status_code == 404
+    assert act(rider_h, mine["id"], action="depart").status_code == 200
+    assert act(rider_h, mine["id"], action="deliver", otp="0000").status_code == 400
+    assert act(rider_h, mine["id"], action="deliver").status_code == 400
+    assert act(rider_h, mine["id"], action="deliver", otp=mine["otp"]).get_json()["order"]["status"] == 4
+
+    full = client.get("/api/staff/state", headers=admin).get_json()
+    done = next(o for o in full["orders"] if o["id"] == mine["id"])
+    assert [e["action"] for e in done["events"]] == ["accept", "pick", "claim", "depart", "deliver"]
+    assert {e["byName"] for e in done["events"]} == {"Salon", "Rider One"}
+
+    # a stale admin save cannot undo what the shop and rider just did
+    full["orders"][[o["id"] for o in full["orders"]].index(mine["id"])]["status"] = 0
+    assert client.put("/api/staff/state", headers=admin, json=full).status_code == 200
+    assert next(o for o in client.get("/api/staff/state", headers=admin).get_json()["orders"] if o["id"] == mine["id"])["status"] == 4
+
+    # suspending an account ends its session at once
+    assert client.patch(f"/api/staff/users/{rider_u['id']}", headers=admin, json={"active": False}).status_code == 200
+    assert client.get("/api/staff/state", headers=rider_h).status_code == 401
+    assert login("0712000002", "rider-pass-1")[0].status_code == 401
